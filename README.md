@@ -146,7 +146,7 @@ python -m venv .venv
 .venv/bin/python -m unittest discover -s tool -v
 ```
 
-시험은 네트워크를 쓰지 않습니다. `test_collect_latest.py`는 가짜 전송으로 회차 선택, 중복 건너뛰기, 묶기 인자 규칙을, `test_publish_pack.py`는 가짜 `aws`와 가짜 공개 주소로 묶음 검사, 조각을 공개 주소로 확인한 뒤에야 manifest를 올리는지, 중간 실패 때 manifest를 올리지 않는지, 키 철자를 확인합니다. `test_workflow.py`·`test_requirements_lock.py`는 위 구조와 잠금 파일을, `test_globe_collector.py`는 복사해 온 수집 도구의 회차·강수 경계를 확인합니다.
+시험은 네트워크를 쓰지 않습니다. `test_collect_latest.py`는 가짜 전송으로 회차 선택, 중복 건너뛰기, 묶기 인자 규칙을, `test_publish_pack.py`는 가짜 `aws`와 가짜 공개 주소로 묶음 검사, 조각을 공개 주소로 확인한 뒤에야 manifest를 올리는지, 중간 실패 때 manifest를 올리지 않는지, 키 철자를 확인합니다. `test_workflow.py`·`test_requirements_lock.py`는 위 구조와 잠금 파일을, `test_check_upstream.py`는 원본 비교 도구(임시 git 저장소 포함)를, `test_globe_collector.py`는 복사해 온 수집 도구의 회차·강수 경계를 확인합니다.
 
 로컬에서 두 단계를 직접 돌릴 수 있습니다. **`publish_pack.py`는 실제로 R2에 올립니다.** 위 환경 변수를 셸에 설정하고(파일에 두지 마세요) `aws` CLI v2가 필요합니다.
 
@@ -189,7 +189,11 @@ gh api repos/<소유자>/<저장소>/actions/workflows/collect-globe.yml --jq .s
 
 원본의 `requirements-globe.txt`(최상위 3개 고정)는 이 저장소에서 `requirements-globe.in`이라는 이름으로 같은 내용을 두고, `requirements-globe.txt`는 그것을 해시로 잠근 파일입니다(위 '의존성 고정과 갱신').
 
-이 저장소에만 있는 파일은 `tool/collect_latest.py`(build 잡), `tool/publish_pack.py`(upload 잡), `tool/lock_requirements.py`(잠금 생성), 시험 파일들(`test_collect_latest.py`·`test_publish_pack.py`·`test_workflow.py`·`test_requirements_lock.py`·`globe_fakes.py`), `.github/workflows/`의 두 워크플로입니다. 원본과 같은지는 앱 저장소 쪽에서 `git show main:tool/<파일> | sha256sum`으로 구한 값을 이 저장소의 `sha256sum tool/<파일>`과 비교해서 봅니다(`.in`은 앱 저장소의 `requirements-globe.txt`와 비교). 지구 그림(JPEG)은 앱이 이 수집 경로에서 쓰지 않아 복사하지 않았고, 수집기는 빈 `earth.jpg`를 임시 폴더에 만들어 다시 받지 않게 합니다.
+이 저장소에만 있는 파일은 `tool/collect_latest.py`(build 잡), `tool/publish_pack.py`(upload 잡), `tool/lock_requirements.py`(잠금 생성), `tool/check_upstream.py`(원본 비교), 시험 파일들(`test_collect_latest.py`·`test_publish_pack.py`·`test_workflow.py`·`test_requirements_lock.py`·`test_check_upstream.py`·`globe_fakes.py`), `.github/workflows/`의 두 워크플로입니다.
+
+원본과 같은지는 `python tool/check_upstream.py <앱 저장소 폴더>`로 봅니다. 앱 저장소의 `main`(다른 브랜치·커밋은 `--ref`)에서 `git show`로 읽기만 하고, 줄바꿈 차이는 무시하며, `.in`은 앱 저장소의 `requirements-globe.txt`와 견줍니다. 이 저장소 쪽은 작업 폴더의 파일을 그대로 읽으므로 커밋하지 않은 수정도 비교에 들어갑니다. `같음`이 아닌 것(`다름`·`원본 없음`·`복사본 없음`)이 하나라도 있으면 종료 코드 1입니다. 앱 쪽이 바뀌어 `다름`이 나오면 원본을 이 저장소로 옮기고 시험을 다시 돌리세요. 앱 저장소가 있는 PC에서 손으로 돌리는 점검입니다(Actions에는 앱 저장소가 없어 자동으로 돌지 않습니다).
+
+지구 그림(JPEG)은 앱이 이 수집 경로에서 쓰지 않아 복사하지 않았고, 수집기는 빈 `earth.jpg`를 임시 폴더에 만들어 다시 받지 않게 합니다.
 
 ## 한계
 
