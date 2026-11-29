@@ -1,0 +1,40 @@
+# 공개 저장소는 60일간 활동이 없으면 예약 실행이 꺼진다. 이를 막으려고 한 달에 한 번 두 가지를 한다.
+# ① 수집·자기 자신 워크플로 활성화 호출 ② 빈 기록 커밋.
+# 공식 문서로 확인된 것과 확인되지 않은 것은 README '60일 규칙' 절에 있다.
+name: keepalive
+
+on:
+  schedule:
+    - cron: '23 3 1 * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  enable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: 워크플로 활성화 호출
+        run: |
+          gh workflow enable collect-globe.yml
+          gh workflow enable keepalive.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 빈 기록 커밋
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit --allow-empty -m 'chore: 예약 실행이 꺼지지 않도록 월간 기록 커밋을 남긴다'
+          git push

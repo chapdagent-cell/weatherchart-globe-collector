@@ -1,0 +1,45 @@
+# 최신 NOAA GFS 회차를 묶어 Cloudflare R2에 올린다. 설명은 README.md 참고.
+name: collect-globe
+
+on:
+  # 04:37·16:37 UTC. 정시를 피해 예약 실행 혼잡을 줄인다. 지연되거나 건너뛰는 일이 있을 수 있다.
+  schedule:
+    - cron: '37 4,16 * * *'
+  # 수동 실행. PR 계열 트리거는 일부러 두지 않는다(포크·외부 변경에 비밀이 가지 않게).
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 같은 때 두 번 돌지 않게 한다. 앞선 실행을 끊지 않고 기다린다(올리는 도중 취소 방지).
+concurrency:
+  group: collect-globe
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # 외부 액션은 태그가 아니라 커밋 SHA로 고정한다(주석이 사람이 읽는 버전).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: 의존성 설치
+        run: python -m pip install -r tool/requirements-globe.txt
+      - name: 시험
+        run: python -m unittest discover -s tool -v
+      # 비밀은 이 단계에만 준다.
+      - name: 수집과 업로드
+        run: python tool/collect_latest.py
+        env:
+          PYTHONUNBUFFERED: '1'
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          GLOBE_PUBLIC_BASE_URL: ${{ vars.GLOBE_PUBLIC_BASE_URL }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_PREFIX: ${{ vars.R2_PREFIX }}
