@@ -11,9 +11,10 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import publish_pack as pp
 from globe_fakes import (CFG, ENDPOINT, MANIFEST_KEY, MANIFEST_URL, OLD_MANIFEST, PUBLIC, RUN, RUN_DIR, RUN_UTC,
@@ -356,11 +357,30 @@ class PublishTest(unittest.TestCase):
         self.sleep = patcher.start()
         self.addCleanup(patcher.stop)
 
-    def publish(self, aws=None, now=UPLOAD_NOW):
+    def publish(self, aws=None, now=UPLOAD_NOW, fetch=None):
         """now는 upload 잡이 도는 시각(진짜 시계에 기대지 않는다). 찍힌 글은 self.output에 남는다."""
         self.output = io.StringIO()
         with contextlib.redirect_stdout(self.output):
-            return pp.publish(CFG, self.pack, fetch=self.web, runner=aws or self.aws, now=now)
+            return pp.publish(CFG, self.pack, fetch=fetch or self.web, runner=aws or self.aws, now=now)
+
+    def chunk_check_fetch(self, *outcomes):
+        """공개 조각 확인(조각 주소에 ?t=가 붙은 요청)의 처음 몇 번을 outcomes(HTTP 상태 숫자 또는 예외)로 실패시키는 fetch.
+
+        그다음 요청과 다른 주소는 가짜 공개 주소(self.web)가 답한다. 조각 확인 횟수는 self.chunk_checks에 센다.
+        """
+        queue, self.chunk_checks = list(outcomes), 0
+
+        def fetch(url, method='GET'):
+            if '.bin.gz?t=' in url:
+                self.chunk_checks += 1
+                if queue:
+                    outcome = queue.pop(0)
+                    if isinstance(outcome, BaseException):
+                        raise outcome
+                    return outcome, {}, b''
+            return self.web(url, method)
+
+        return fetch
 
     def test_uploads_chunks_first_manifest_last_with_exact_keys(self):
         self.assertEqual(self.publish(), RUN_UTC)
@@ -382,17 +402,47 @@ class PublishTest(unittest.TestCase):
             self.assertTrue(command[4].startswith('s3://weatherchart-globe/'))
             self.assertNotIn('kid-111', ' '.join(command))
             self.assertNotIn('sec-222', ' '.join(command))
-        env = self.aws.envs[0]
-        self.assertEqual((env['AWS_ACCESS_KEY_ID'], env['AWS_SECRET_ACCESS_KEY'], env['AWS_DEFAULT_REGION'],
-                          env['AWS_REQUEST_CHECKSUM_CALCULATION']),
-                         ('kid-111', 'sec-222', 'auto', 'when_required'))
+        self.assertEqual(len(self.aws.envs), 5)  # 조각 4개와 manifest. 올릴 때마다 환경을 새로 만드므로 전부 본다
+        for env in self.aws.envs:
+            self.assertEqual((env['AWS_ACCESS_KEY_ID'], env['AWS_SECRET_ACCESS_KEY'], env['AWS_DEFAULT_REGION'],
+                              env['AWS_REQUEST_CHECKSUM_CALCULATION']),
+                             ('kid-111', 'sec-222', 'auto', 'when_required'))
+
+    def test_finish_line_counts_every_object_and_byte(self):
+        # README가 이 줄의 객체 수·바이트를 보라고 한다(조각 4개와 manifest).
+        self.publish()
+        total = sum(entry.stat().st_size for entry in self.pack.iterdir())
+        self.assertIn(f'올림 완료: {RUN_UTC} 객체 5개 {total:,}바이트', self.output.getvalue())
+
+    def test_chunk_is_checked_on_the_public_address_before_the_manifest_goes_up(self):
+        # manifest가 공개되면 앱이 곧바로 읽는다. 조각이 공개 주소로 온전히 보이는지 먼저 확인하고 그다음에 올린다.
+        events = []
+
+        def web(url, method='GET'):
+            events.append(('공개', url.split('?')[0]))
+            return self.web(url, method)
+
+        def aws(command, **kwargs):
+            events.append(('올림', command[4].split('/', 3)[3]))
+            return self.aws(command, **kwargs)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            pp.publish(CFG, self.pack, fetch=web, runner=aws, now=UPLOAD_NOW)
+        names = ('weather-000.bin.gz', 'weather-003.bin.gz', 'temperature_pressure-000.bin.gz',
+                 'temperature_pressure-003.bin.gz')
+        self.assertEqual(events, [
+            ('공개', MANIFEST_URL),  # 이미 올린 회차인지
+            *[('올림', f'{RUN_DIR}/{name}') for name in names],
+            ('공개', f'{PUBLIC}/{RUN_DIR}/weather-000.bin.gz'),  # 조각이 공개 주소로 온전히 보이는지
+            ('올림', MANIFEST_KEY),
+            ('공개', MANIFEST_URL)])  # 올린 manifest가 공개 주소에 보이는지
 
     def test_public_check_bypasses_edge_cache(self):
         self.publish()
         checks = [url for _, url in self.web.calls if '?t=' in url]
         self.assertEqual(len(checks), 2)
-        self.assertTrue(checks[0].startswith(MANIFEST_URL))
-        self.assertIn(f'{RUN_DIR}/weather-000.bin.gz', checks[1])
+        self.assertIn(f'{RUN_DIR}/weather-000.bin.gz', checks[0])
+        self.assertTrue(checks[1].startswith(MANIFEST_URL))
 
     def test_skips_when_run_already_published(self):
         self.web.put(MANIFEST_URL, f'{{"runUtc": "{RUN_UTC}"}}'.encode())
@@ -460,15 +510,87 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(aws.attempts[flaky], 3)
         self.assertEqual(aws.uploads[-1]['key'], MANIFEST_KEY)
 
-    def test_public_check_rejects_different_chunk_bytes(self):
-        aws = FakeAws(self.web, serve=lambda key, data: (200, {}, data if key == MANIFEST_KEY else b'tampered'))
-        with self.assertRaisesRegex(RuntimeError, '공개 조각'):
+    def assert_manifest_untouched(self, aws):
+        """manifest는 올리려 하지도 않았고, 앱이 보던 옛 manifest가 그대로다."""
+        self.assertNotIn(MANIFEST_KEY, aws.attempts)
+        self.assertEqual(self.web.objects[MANIFEST_URL][2], OLD_MANIFEST)
+
+    def test_manifest_failure_keeps_old_manifest_after_three_tries(self):
+        self.web.put(MANIFEST_URL, OLD_MANIFEST)
+        aws = FakeAws(self.web, fail={MANIFEST_KEY})
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, '업로드 실패'):
             self.publish(aws)
+        self.assertEqual(aws.attempts[MANIFEST_KEY], 3)
+        self.assertEqual(self.web.objects[MANIFEST_URL][2], OLD_MANIFEST)
+        checks = [url for _, url in self.web.calls if '?t=' in url]
+        self.assertEqual(len(checks), 1)  # 조각 확인까지만 했고, 올린 manifest를 확인하는 데까지 가지 않았다
+        self.assertIn('weather-000.bin.gz', checks[0])
+
+    def test_public_check_rejects_different_chunk_bytes(self):
+        self.web.put(MANIFEST_URL, OLD_MANIFEST)
+        aws = FakeAws(self.web, serve=lambda key, data: (200, {}, data if key == MANIFEST_KEY else b'tampered'))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, '공개 조각.*sha256'):
+            self.publish(aws)
+        self.assert_manifest_untouched(aws)
 
     def test_public_check_rejects_content_encoding(self):
+        self.web.put(MANIFEST_URL, OLD_MANIFEST)
         aws = FakeAws(self.web, serve=lambda key, data: (200, {'content-encoding': 'gzip'}, data))
-        with self.assertRaisesRegex(RuntimeError, '공개 조각'):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, '공개 조각.*Content-Encoding'):
             self.publish(aws)
+        self.assert_manifest_untouched(aws)
+
+    def test_public_check_rejects_chunk_the_public_address_cannot_serve(self):
+        # r2.dev를 켜지 않았거나 공개 주소가 다른 버킷을 가리키면 조각이 안 보인다. 그 설정으로는 manifest를 공개하지 않는다.
+        self.web.put(MANIFEST_URL, OLD_MANIFEST)
+        aws = FakeAws(self.web, serve=lambda key, data: (404, {}, b'') if key != MANIFEST_KEY else (200, {}, data))
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaisesRegex(RuntimeError, r'HTTP 404.*manifest는 올리지 않았습니다'):
+            self.publish(aws)
+        self.assert_manifest_untouched(aws)
+
+    def test_public_chunk_check_retries_transient_failures_then_publishes(self):
+        # 이 확인이 관문이라 일시 오류(5xx·연결 실패)로 새 회차를 놓치면 안 된다. 조각 올리기처럼 3번까지, 2초·4초 쉬며 시도한다.
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(self.publish(fetch=self.chunk_check_fetch(503, URLError('temporary'))), RUN_UTC)
+        self.assertEqual(self.chunk_checks, 3)
+        self.assertEqual(self.sleep.mock_calls, [call(2), call(4)])
+        self.assertEqual(self.aws.uploads[-1]['key'], MANIFEST_KEY)
+        self.assertIn('공개 조각 확인 실패 1/3: weather-000.bin.gz (HTTP 503)', errors.getvalue())
+        self.assertIn('공개 조각 확인 실패 2/3: weather-000.bin.gz (연결 실패(URLError))', errors.getvalue())
+
+    def test_public_chunk_check_also_retries_a_truncated_download(self):
+        # 받다 만 본문은 http.client의 예외이고 OSError가 아니다.
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.publish(fetch=self.chunk_check_fetch(IncompleteRead(b'part'))), RUN_UTC)
+        self.assertEqual(self.chunk_checks, 2)
+
+    def test_public_chunk_check_gives_up_after_three_tries_and_keeps_the_old_manifest(self):
+        self.web.put(MANIFEST_URL, OLD_MANIFEST)
+        hostile = OSError(f'boom\n::error::x {ENDPOINT} kid-111')  # 예외 글에는 줄바꿈과 계정 주소가 들어 있을 수 있다
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaisesRegex(
+                RuntimeError, r'연결 실패\(OSError\).*manifest는 올리지 않았습니다') as caught:
+            self.publish(fetch=self.chunk_check_fetch(hostile, hostile, hostile))
+        self.assertEqual(self.chunk_checks, 3)
+        self.assertEqual(self.sleep.mock_calls, [call(2), call(4)])  # 마지막 실패 뒤에는 쉬지 않는다
+        self.assert_manifest_untouched(self.aws)
+        for text in (str(caught.exception), errors.getvalue()):  # 로그에는 예외 이름만 나온다
+            for leaked in ('boom', '::error::', 'acct123', 'kid-111'):
+                self.assertNotIn(leaked, text)
+
+    def test_rerun_after_a_failed_public_check_publishes_the_same_pack(self):
+        # README가 약속하는 복구: 공개 주소 설정을 고친 뒤 같은 묶음으로 upload 잡만 다시 돌리면 올라간다.
+        self.web.put(MANIFEST_URL, OLD_MANIFEST)
+        broken = FakeAws(self.web, serve=lambda key, data: (404, {}, b'') if key != MANIFEST_KEY else (200, {}, data))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(RuntimeError):
+            self.publish(broken)
+        self.assert_manifest_untouched(broken)
+        fixed = FakeAws(self.web)
+        self.assertEqual(self.publish(fixed), RUN_UTC)
+        self.assertEqual(fixed.uploads[-1]['key'], MANIFEST_KEY)
+        self.assertEqual(self.web.objects[MANIFEST_URL][2], (self.pack / 'manifest.json').read_bytes())
 
     def test_public_check_error_cannot_inject_workflow_commands(self):
         # 공개 주소가 돌려준 값도 그대로 찍지 않는다(줄바꿈이 ::error:: 같은 로그 명령이 되지 않게).

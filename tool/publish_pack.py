@@ -21,6 +21,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlparse
@@ -192,18 +193,15 @@ def load_pack(pack):
     return manifest
 
 
-def upload(pack, manifest, cfg, runner=subprocess.run):
-    """조각을 먼저, manifest를 마지막에 올린다. 조각 하나가 3번 다 실패하면 예외로 멈춰 manifest를 올리지 않는다.
-
-    (올린 객체 수, 올린 바이트 수)를 돌려준다.
-    """
+def _aws_copy(cfg, runner):
+    """`aws s3 cp` 한 번(실패하면 3번까지)을 하는 함수를 만든다. 그 함수는 올린 바이트 수를 돌려준다."""
     env = {
         **os.environ,
         'AWS_ACCESS_KEY_ID': cfg['key_id'],
         'AWS_SECRET_ACCESS_KEY': cfg['secret'],
         'AWS_DEFAULT_REGION': 'auto',  # R2의 리전 값. SDK가 요구할 뿐 R2는 쓰지 않는다
         # AWS CLI 2.22.36부터 기본인 체크섬 trailer를 끈다(S3 호환 서비스와 어긋나는 일을 막는다).
-        # 무결성은 올리기 전 묶음 대조(load_pack)와 올린 뒤 sha256 대조(verify)로 확인한다.
+        # 무결성은 올리기 전 묶음 대조(load_pack)와 올린 뒤 공개 주소 sha256 대조(verify_chunk)로 확인한다.
         'AWS_REQUEST_CHECKSUM_CALCULATION': 'when_required',
     }
 
@@ -221,29 +219,65 @@ def upload(pack, manifest, cfg, runner=subprocess.run):
                 time.sleep(2 * attempt)
         raise RuntimeError(f'업로드 실패: {key}')
 
+    return copy
+
+
+def upload_chunks(pack, manifest, cfg, runner=subprocess.run):
+    """조각을 모두 올린다. 하나가 3번 다 실패하면 예외로 멈춘다. (올린 조각 수, 올린 바이트 수)."""
+    copy = _aws_copy(cfg, runner)
     count, size = 0, 0
     for chunks in manifest['layers'].values():
         for chunk in chunks:
             size += copy(pack / chunk['file'], chunk_key(cfg, manifest['runUtc'], chunk['file']),
                          CHUNK_CACHE, 'application/gzip')
             count += 1
-    size += copy(pack / 'manifest.json', manifest_key(cfg), MANIFEST_CACHE, 'application/json')
-    return count + 1, size
+    return count, size
 
 
-def verify(manifest, cfg, fetch):
-    """공개 주소로 manifest의 runUtc와 조각 1개의 sha256·Content-Encoding 없음을 대조한다."""
-    query = f'?t={int(time.time())}'  # 가장자리 캐시(최대 60초)가 옛 manifest를 주지 못하게 한다
+def upload_manifest(pack, cfg, runner=subprocess.run):
+    """manifest.json을 올린다(올린 바이트 수). 3번 다 실패하면 예외로 멈추고 앱이 보던 옛 manifest가 남는다."""
+    return _aws_copy(cfg, runner)(pack / 'manifest.json', manifest_key(cfg), MANIFEST_CACHE, 'application/json')
+
+
+def _chunk_problem(url, chunk, fetch):
+    """공개 조각이 올린 파일 그대로 보이면 None, 아니면 문제를 한 줄로. 글에는 고정 문구·숫자·예외 이름만 넣는다."""
     # urllib은 Accept-Encoding: identity로 요청하므로 응답에 Content-Encoding이 보이면 전송 압축이 아니라
     # 객체 자체에 붙은 값이다(앱의 sha256 검사를 깨는 경우). gzip으로 요청하면 이 둘을 구분할 수 없다.
-    seen = published_run(cfg, fetch, query)
+    try:
+        status, headers, body = fetch(f'{url}?t={int(time.time())}')
+    except (OSError, HTTPException) as error:  # 연결·DNS·TLS·시간 초과, 받다 만 본문. 예외 글은 줄바꿈·주소가 섞일 수 있어 찍지 않는다
+        return f'연결 실패({type(error).__name__})'
+    if status != 200:
+        return f'HTTP {status}'
+    if headers.get('content-encoding'):
+        return 'Content-Encoding이 붙어 있음'
+    if hashlib.sha256(body).hexdigest() != chunk['sha256']:
+        return 'sha256이 올린 파일과 다름'
+    return None
+
+
+def verify_chunk(manifest, cfg, fetch):
+    """공개 주소로 조각 1개를 대조한다(sha256·Content-Encoding 없음). manifest를 올리기 전에 거치는 관문이다.
+
+    일시 오류로 새 회차를 놓치지 않게 조각 올리기처럼 3번까지 시도한다. 끝내 어긋나면 예외로 멈춰 manifest를 올리지 않는다.
+    """
+    chunk = next(iter(manifest['layers'].values()))[0]
+    url = f"{cfg['public']}/{chunk_key(cfg, manifest['runUtc'], chunk['file'])}"
+    for attempt in (1, 2, 3):
+        problem = _chunk_problem(url, chunk, fetch)
+        if problem is None:
+            return
+        print(f"공개 조각 확인 실패 {attempt}/3: {chunk['file']} ({problem})", file=sys.stderr)
+        if attempt < 3:
+            time.sleep(2 * attempt)
+    raise RuntimeError(f"공개 조각을 확인하지 못했습니다({problem}): {chunk['file']} (manifest는 올리지 않았습니다)")
+
+
+def verify_manifest(manifest, cfg, fetch):
+    """올린 manifest가 공개 주소에서 올린 회차로 보이는지 대조한다."""
+    seen = published_run(cfg, fetch, f'?t={int(time.time())}')  # 가장자리 캐시(최대 60초)가 옛 manifest를 주지 못하게 한다
     if seen != manifest['runUtc']:
         raise RuntimeError(f"공개 manifest의 회차({seen!r})가 올린 회차({manifest['runUtc']})와 다릅니다")
-    chunk = next(iter(manifest['layers'].values()))[0]
-    status, headers, body = fetch(
-        f"{cfg['public']}/{chunk_key(cfg, manifest['runUtc'], chunk['file'])}{query}")
-    if status != 200 or hashlib.sha256(body).hexdigest() != chunk['sha256'] or headers.get('content-encoding'):
-        raise RuntimeError(f"공개 조각이 올린 파일과 다릅니다(HTTP {status}): {chunk['file']}")
 
 
 def _is_newer(published, run_utc, now):
@@ -256,8 +290,10 @@ def _is_newer(published, run_utc, now):
 
 
 def publish(cfg, pack, fetch=http, runner=subprocess.run, now=None):
-    """묶음 검사, 이미 올렸거나 더 새 회차가 올라가 있으면 종료, 업로드, 공개 주소 확인. 새로 올린 runUtc(없으면 None).
+    """묶음 검사, 이미 올렸거나 더 새 회차가 올라가 있으면 종료, 조각 업로드, 공개 주소로 조각 확인, manifest 업로드,
+    공개 주소로 manifest 확인. 새로 올린 runUtc(없으면 None).
 
+    manifest는 앱이 곧바로 읽으므로 조각이 공개 주소로 온전히 보이는 것을 확인한 뒤에만 올린다.
     build와 upload 사이에는 틈이 있고 upload만 다시 실행할 수도 있다. 그래서 오래된 묶음이 더 새 공개 회차를 덮어쓰지
     않게 하고, 미래 회차는 받지 않는다(받으면 그 값이 앞으로의 모든 회차를 '낡은 것'으로 만들어 막는다).
     """
@@ -276,9 +312,11 @@ def publish(cfg, pack, fetch=http, runner=subprocess.run, now=None):
         print(f'공개 manifest의 회차({published!r})가 묶음 회차({run_utc})보다 새 것이라 올리지 않습니다')
         return None
     print(f'새 회차를 올립니다: {run_utc}')
-    count, size = upload(pack, manifest, cfg, runner)
-    verify(manifest, cfg, fetch)
-    print(f'올림 완료: {run_utc} 객체 {count}개 {size:,}바이트 {time.monotonic() - started:.0f}초')
+    count, size = upload_chunks(pack, manifest, cfg, runner)
+    verify_chunk(manifest, cfg, fetch)  # 이게 실패하면 manifest는 올라가지 않아 앱이 보던 옛 회차가 그대로 남는다
+    size += upload_manifest(pack, cfg, runner)
+    verify_manifest(manifest, cfg, fetch)
+    print(f'올림 완료: {run_utc} 객체 {count + 1}개 {size:,}바이트 {time.monotonic() - started:.0f}초')
     return run_utc
 
 

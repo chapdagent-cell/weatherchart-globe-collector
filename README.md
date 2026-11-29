@@ -13,7 +13,7 @@ NOAA 공개 버킷(GRIB2)
   │   tool/collect_latest.py   회차 선택 → 중복 확인 → 묶기
   │   └ artifact `globe-pack`  (조각 43개 + manifest.json)
   └ upload 잡 (R2 키는 여기에만 · PyPI 패키지 설치 없음)
-      tool/publish_pack.py     묶음 검사 → 업로드 → 공개 주소 확인
+      tool/publish_pack.py     묶음 검사 → 조각 업로드 → 공개 주소로 조각 확인 → manifest 업로드 → 공개 주소로 manifest 확인
   → R2: <R2_PREFIX>/runs/<회차>/조각  (먼저)
         <R2_PREFIX>/manifest.json     (마지막)
   → 앱이 manifest 주소를 읽어 최신 회차를 재생
@@ -25,8 +25,9 @@ NOAA 공개 버킷(GRIB2)
 2. **중복 확인**(build) — 공개 manifest의 `runUtc`가 고른 회차와 같으면 묶지도 않고 끝냅니다(중복 실행은 무해, upload 잡은 건너뜀). 공개 주소가 404면 처음이므로 계속합니다. 404 이외의 오류(403·5xx 등)는 멈춥니다.
 3. **묶기**(build) — 수집기 세 개(`build_weather_globe_sample`·`build_globe_temperature_pressure`·`build_globe_east_asia_clouds`)를 `--run YYYYMMDDHH`로 돌리고 `split_globe_pack`으로 43개 조각과 `manifest.json`을 만들어 artifact로 넘깁니다.
 4. **묶음 검사**(upload) — 올리기 전에 manifest의 모든 조각을 실제 파일과 크기·sha256으로 대조하고 이름·항목·크기 한도를 확인합니다. 하나라도 어긋나면 R2에 아무것도 올리지 않습니다. 지금보다 미래인 회차는 받지 않습니다. 이미 올린 회차(공개 manifest의 `runUtc`가 같음)이거나 공개 manifest가 이미 더 새 회차면 올리지 않고 끝냅니다(upload 잡만 다시 돌려도 오래된 묶음이 새 회차를 덮어쓰지 않게).
-5. **업로드**(upload) — `aws s3 cp --endpoint-url`로 조각을 먼저, `manifest.json`을 마지막에 올립니다. 조각마다 3번까지 다시 시도하고, 하나라도 끝내 실패하면 manifest를 올리지 않고 실패로 끝냅니다. 그러면 앱이 보던 기존 manifest가 그대로 남습니다.
-6. **공개 주소 확인**(upload) — 올린 뒤 공개 주소에서 manifest의 `runUtc`와 조각 1개의 sha256(그리고 `Content-Encoding`이 없는지)을 대조합니다.
+5. **조각 올리기**(upload) — `aws s3 cp --endpoint-url`로 조각을 올립니다. 조각마다 3번까지 다시 시도하고, 하나라도 끝내 실패하면 manifest를 올리지 않고 실패로 끝냅니다. 그러면 앱이 보던 기존 manifest가 그대로 남습니다.
+6. **공개 주소로 조각 확인**(upload) — 올린 조각 1개를 공개 주소에서 받아 sha256과 `Content-Encoding`이 없는지를 대조합니다. 이 확인이 manifest를 올리기 전의 관문이라, 일시 오류(연결 실패·5xx·429)로 새 회차를 놓치지 않게 조각 올리기처럼 3번까지 다시 시도합니다(2초·4초 간격). 끝내 어긋나면(공개 주소 설정이 틀렸거나 조각이 다르게 보임) 실패로 끝나고 manifest는 올리지 않습니다(앱이 보던 기존 manifest가 그대로 남습니다).
+7. **manifest 올리기와 확인**(upload) — `manifest.json`을 마지막에 올리고(3번까지 다시 시도) 공개 주소의 manifest가 올린 `runUtc`로 바뀌었는지 대조합니다.
 
 ## 출처와 이용 조건
 
@@ -95,7 +96,7 @@ gh variable set GLOBE_PUBLIC_BASE_URL --repo <소유자>/<저장소>
 |---|---|---|
 | 비밀 | 없음 | R2 키 3개(업로드 단계에만) |
 | 외부 코드 | PyPI wheel 9개. 해시로 고정(`--require-hashes`)해 목록에 없거나 해시가 다르면 설치를 거부 | 설치하지 않음. 러너에 있는 `aws` CLI와 표준 라이브러리만(`python3 -I`) |
-| 하는 일 | 시험, 회차 선택, 묶기, 묶음을 artifact로 넘김 | 묶음 검사, 업로드, 공개 주소 확인 |
+| 하는 일 | 시험, 회차 선택, 묶기, 묶음을 artifact로 넘김 | 묶음 검사, 조각 업로드, 공개 주소로 조각 확인, manifest 업로드·확인 |
 
 - 올리는 코드(`tool/publish_pack.py`)는 artifact가 아니라 upload 잡이 저장소에서 새로 받습니다. build 잡이 바꿔 치울 수 없습니다.
 - upload 잡은 넘어온 묶음도 믿지 않습니다. 올리기 전에 manifest의 모든 조각을 **실제 파일과** 크기·sha256으로 대조하고, 조각 이름을 `<레이어>-<시각 3자리>.bin.gz` 꼴로 제한하며(이름이 R2 키가 되기 때문), 목록에 없는 파일·항목과 비정상적인 크기를 거부합니다. `manifest.json`도 `split_globe_pack`이 쓰는 글 그대로여야 하고(중복 키처럼 파서마다 달리 읽히는 글을 거릅니다), 회차는 ASCII 표기·달력에 있는 날짜·지금보다 미래가 아니어야 합니다. 하나라도 어긋나면 R2에 아무것도 올리지 않습니다.
@@ -145,7 +146,7 @@ python -m venv .venv
 .venv/bin/python -m unittest discover -s tool -v
 ```
 
-시험은 네트워크를 쓰지 않습니다. `test_collect_latest.py`는 가짜 전송으로 회차 선택, 중복 건너뛰기, 묶기 인자 규칙을, `test_publish_pack.py`는 가짜 `aws`와 가짜 공개 주소로 묶음 검사, manifest가 마지막인지, 중간 실패 때 manifest를 올리지 않는지, 키 철자를 확인합니다. `test_workflow.py`·`test_requirements_lock.py`는 위 구조와 잠금 파일을, `test_globe_collector.py`는 복사해 온 수집 도구의 회차·강수 경계를 확인합니다.
+시험은 네트워크를 쓰지 않습니다. `test_collect_latest.py`는 가짜 전송으로 회차 선택, 중복 건너뛰기, 묶기 인자 규칙을, `test_publish_pack.py`는 가짜 `aws`와 가짜 공개 주소로 묶음 검사, 조각을 공개 주소로 확인한 뒤에야 manifest를 올리는지, 중간 실패 때 manifest를 올리지 않는지, 키 철자를 확인합니다. `test_workflow.py`·`test_requirements_lock.py`는 위 구조와 잠금 파일을, `test_globe_collector.py`는 복사해 온 수집 도구의 회차·강수 경계를 확인합니다.
 
 로컬에서 두 단계를 직접 돌릴 수 있습니다. **`publish_pack.py`는 실제로 R2에 올립니다.** 위 환경 변수를 셸에 설정하고(파일에 두지 마세요) `aws` CLI v2가 필요합니다.
 
@@ -195,14 +196,14 @@ gh api repos/<소유자>/<저장소>/actions/workflows/collect-globe.yml --jq .s
 - **비밀과 의존 패키지가 같은 환경에 있던 위험은 해결했습니다**(잡 분리 + 해시 고정 — 위 '비밀과 외부 코드를 떼어 놓은 구조'). 남은 것은 두 가지입니다. ① 오염된 build 잡은 키를 읽지 못해도 잘못된 날씨 자료를 올리게 만들 수 있습니다(업로드 전 검사는 형식·일관성만 봅니다). ② 저장소 비밀은 이 저장소의 어느 브랜치에서 돌린 워크플로든 받을 수 있습니다(쓰기 권한자 한정). 더 줄이려면 upload 잡에 GitHub **Environment**를 걸고(배포 브랜치를 `main`으로 제한) 비밀을 환경 비밀로 옮기세요. 설정 변경이 필요해 쓰지 않았습니다.
 - upload 잡이 실패하면 Actions에서 **Re-run failed jobs**로 upload 잡만 다시 돌릴 수 있습니다(묶음 artifact는 1일 보관). 그사이 더 새 회차가 올라갔다면 upload 잡은 올리지 않고 끝납니다. 하루가 지나면 다음 예약 실행이 새로 묶습니다.
 - 알림: 예약 실행 실패 메일은 `cron` 줄을 마지막으로 바꾼 사용자에게 갑니다(공식 문서). 메일을 받을 계정이 첫 푸시를 하세요.
-- 새 manifest는 조각을 모두 올린 직후 공개되고, 그다음에 공개 주소 확인을 합니다. 공개 경로 설정이 잘못돼 있으면 새 manifest가 노출된 채 실행이 실패합니다(앱은 받지 못한 조각 때문에 이전 회차로 물러납니다). 설정을 고친 뒤에는 같은 회차를 중복으로 보고 건너뛰므로 다시 올릴 필요는 없습니다.
+- 새 manifest는 조각을 모두 올리고 **공개 주소에서 조각 1개가 온전히 보이는 것을 확인한 뒤에만** 올립니다. 공개 경로 설정이 잘못돼 있으면 manifest를 올리기 전에 실패로 끝나고 앱이 보던 기존 회차가 그대로 남습니다. 이 경우 같은 회차는 아직 '올린 회차'가 아니므로, 설정을 고친 뒤 upload 잡을 다시 돌리면(위 항목, artifact 1일 보관) 같은 묶음을 다시 올립니다. 조각 확인은 1개만 하므로 나머지 조각까지 공개 주소로 일일이 대조하지는 않습니다(`aws`가 올릴 때 오류를 내지 않았다는 것과 같은 경로의 1개가 맞다는 것에 기댑니다). manifest를 올린 뒤의 마지막 확인(공개 manifest의 `runUtc`)이 실패했다면 둘 중 하나입니다. 올린 manifest는 이미 공개됐는데 확인 요청만 실패했거나(일시 오류), 공개 주소가 아직 옛 manifest나 404를 보여 주는 것입니다. 앱이 새 회차를 보는지는 `curl -s <manifest 주소>`의 `runUtc`로 확인하고, upload 잡을 다시 돌리면 이미 공개됐을 때는 '이미 올린 회차'로 끝나고 아니면 다시 올립니다.
 - NOAA의 파일 이름이나 구조가 바뀌면 수집 도구를 고쳐야 합니다. 그때까지 수집은 실패로 끝나고 기존 manifest가 유지됩니다.
 
 ## 처음 실행할 때 확인할 것
 
 1. Actions 탭에서 `collect-globe`를 수동 실행(Run workflow)합니다.
 2. build 잡 로그에서 "의존성 설치"가 통과하는지(`--require-hashes` — 리눅스 wheel 해시가 러너에서 실제로 맞는지), 시험이 통과하는지, `eccodes`를 불러오는지, `묶음 완료:` 줄의 조각 수·걸린 시간을 봅니다. 마지막 단계의 "묶음 넘기기"가 `globe-pack` artifact를 올립니다.
-3. upload 잡 로그에서 `aws` CLI 동작(R2 체크섬 포함), 마지막 `올림 완료:` 줄의 객체 수·바이트를 봅니다. artifact를 풀면 `manifest.json`이 폴더 바로 아래에 있어야 합니다(없으면 "묶음 검사 실패: manifest.json이 없거나…"로 멈춥니다).
+3. upload 잡 로그에서 `aws` CLI 동작(R2 체크섬 포함), 마지막 `올림 완료:` 줄의 객체 수·바이트를 봅니다. `공개 조각을 확인하지 못했습니다(…)`로 멈췄다면 괄호 안이 이유이고, 3번 다시 시도한 뒤였으며 manifest는 올라가지 않았습니다. `HTTP 404`·`연결 실패(…)`는 공개 주소 설정(`GLOBE_PUBLIC_BASE_URL`, 버킷의 공개 접근)이 틀렸거나 공개 주소 쪽 장애이고, `Content-Encoding이 붙어 있음`·`sha256이 올린 파일과 다름`은 공개 경로가 파일을 바꿔서 내보내는 것입니다. artifact를 풀면 `manifest.json`이 폴더 바로 아래에 있어야 합니다(없으면 "묶음 검사 실패: manifest.json이 없거나…"로 멈춥니다).
 4. `curl -sI <manifest 주소>`가 200과 `cache-control: public, max-age=60`을 돌려주고, 조각 주소의 응답에 `content-encoding` 헤더가 없는지 봅니다.
 5. 바로 한 번 더 실행하면 build 잡이 `이미 올린 회차입니다`로 끝나고 upload 잡이 건너뛰어지는지 봅니다.
 
