@@ -1,3 +1,41 @@
-numpy==2.5.5
-Pillow==13.0.0
-eccodes==2.50.1
+# 해시 고정 잠금 파일. tool/lock_requirements.py가 requirements-globe.in에서 만든다. 손으로 고치지 마세요.
+# 대상: Linux x86_64(glibc 2.28 이상)와 CPython 3.13 — GitHub Actions ubuntu-latest + setup-python 3.13.
+# 해시는 바로 위 주석에 적은 wheel 파일의 sha256이다(pip hash와 같은 값). 다른 플랫폼에서는 설치가 거부된다.
+# 설치: python -m pip install --require-hashes --only-binary=:all: -r tool/requirements-globe.txt
+# 갱신: README '의존성 고정과 갱신'.
+
+# attrs-26.1.0-py3-none-any.whl
+attrs==26.1.0 \
+    --hash=sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309
+
+# cffi-2.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+cffi==2.1.1 \
+    --hash=sha256:a931079504ecc49efed7744c476a5c343a92fabf66dec2db95edb1b2fdc770e2
+
+# eccodes-2.50.1-py3-none-any.whl
+eccodes==2.50.1 \
+    --hash=sha256:2fd6c5f86183ca156778fd9a97425a5e6ff0449d0a11edbe70a96417c3a0cc35
+
+# eccodeslib-2.50.0.34-cp313-cp313-manylinux_2_28_x86_64.whl
+eccodeslib==2.50.0.34 \
+    --hash=sha256:1e79efc7243f7d4a299f55d77e40db5e79131e714116296e0f847ba890e91484
+
+# eckitlib-2.5.0.34-cp313-cp313-manylinux_2_28_x86_64.whl
+eckitlib==2.5.0.34 \
+    --hash=sha256:e295faabc0c050cf78847e92f8e2f468428eea58c8ba843797a09c532b6744a2
+
+# findlibs-0.1.5-py3-none-any.whl
+findlibs==0.1.5 \
+    --hash=sha256:48088b276ea3699422fb3921934db05f9eddfb3cd3fb689c39f5127a97350661
+
+# numpy-2.5.5-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+numpy==2.5.5 \
+    --hash=sha256:824025655df929268bfe6b47ed91a00d14209a6f760847cf150be446829e1ce4
+
+# pillow-13.0.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+pillow==13.0.0 \
+    --hash=sha256:5f56499c1a74d2b862beb0c33b8016f99d095858455df9d21583bbbc1c15b582
+
+# pycparser-3.12-py3-none-any.whl
+pycparser==3.12 \
+    --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e

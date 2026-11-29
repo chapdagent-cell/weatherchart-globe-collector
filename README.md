@@ -9,19 +9,24 @@
 ```
 NOAA 공개 버킷(GRIB2)
   → GitHub Actions (04:37 · 16:37 UTC)
-  → tool/collect_latest.py   회차 선택 → 묶기 → 업로드 → 공개 주소 확인
+  ┌ build 잡  (비밀 없음 · 해시로 고정한 PyPI 패키지만 설치)
+  │   tool/collect_latest.py   회차 선택 → 중복 확인 → 묶기
+  │   └ artifact `globe-pack`  (조각 43개 + manifest.json)
+  └ upload 잡 (R2 키는 여기에만 · PyPI 패키지 설치 없음)
+      tool/publish_pack.py     묶음 검사 → 업로드 → 공개 주소 확인
   → R2: <R2_PREFIX>/runs/<회차>/조각  (먼저)
         <R2_PREFIX>/manifest.json     (마지막)
   → 앱이 manifest 주소를 읽어 최신 회차를 재생
 ```
 
-`collect_latest.py`는 한 번 실행할 때 이 순서로 움직입니다.
+한 번 실행할 때 이 순서로 움직입니다.
 
-1. **회차 선택** — 지금 시각을 6시간 단위(00·06·12·18 UTC)로 내린 최근 4개 회차 중, `1p00`과 `0p25`의 `f024.idx`가 모두 올라온 가장 새 회차를 고릅니다.
-2. **중복 확인** — 공개 manifest의 `runUtc`가 고른 회차와 같으면 아무것도 하지 않고 끝냅니다(중복 실행은 무해). 공개 주소가 404면 처음이므로 계속합니다. 404 이외의 오류(403·5xx 등)는 업로드 전에 멈춥니다.
-3. **묶기** — 수집기 세 개(`build_weather_globe_sample`·`build_globe_temperature_pressure`·`build_globe_east_asia_clouds`)를 `--run YYYYMMDDHH`로 돌리고 `split_globe_pack`으로 43개 조각과 `manifest.json`을 만듭니다.
-4. **업로드** — `aws s3 cp --endpoint-url`로 조각을 먼저, `manifest.json`을 마지막에 올립니다. 조각마다 3번까지 다시 시도하고, 하나라도 끝내 실패하면 manifest를 올리지 않고 실패로 끝냅니다. 그러면 앱이 보던 기존 manifest가 그대로 남습니다.
-5. **공개 주소 확인** — 올린 뒤 공개 주소에서 manifest의 `runUtc`와 조각 1개의 sha256(그리고 `Content-Encoding`이 없는지)을 대조합니다.
+1. **회차 선택**(build) — 지금 시각을 6시간 단위(00·06·12·18 UTC)로 내린 최근 4개 회차 중, `1p00`과 `0p25`의 `f024.idx`가 모두 올라온 가장 새 회차를 고릅니다.
+2. **중복 확인**(build) — 공개 manifest의 `runUtc`가 고른 회차와 같으면 묶지도 않고 끝냅니다(중복 실행은 무해, upload 잡은 건너뜀). 공개 주소가 404면 처음이므로 계속합니다. 404 이외의 오류(403·5xx 등)는 멈춥니다.
+3. **묶기**(build) — 수집기 세 개(`build_weather_globe_sample`·`build_globe_temperature_pressure`·`build_globe_east_asia_clouds`)를 `--run YYYYMMDDHH`로 돌리고 `split_globe_pack`으로 43개 조각과 `manifest.json`을 만들어 artifact로 넘깁니다.
+4. **묶음 검사**(upload) — 올리기 전에 manifest의 모든 조각을 실제 파일과 크기·sha256으로 대조하고 이름·항목·크기 한도를 확인합니다. 하나라도 어긋나면 R2에 아무것도 올리지 않습니다. 지금보다 미래인 회차는 받지 않습니다. 이미 올린 회차(공개 manifest의 `runUtc`가 같음)이거나 공개 manifest가 이미 더 새 회차면 올리지 않고 끝냅니다(upload 잡만 다시 돌려도 오래된 묶음이 새 회차를 덮어쓰지 않게).
+5. **업로드**(upload) — `aws s3 cp --endpoint-url`로 조각을 먼저, `manifest.json`을 마지막에 올립니다. 조각마다 3번까지 다시 시도하고, 하나라도 끝내 실패하면 manifest를 올리지 않고 실패로 끝냅니다. 그러면 앱이 보던 기존 manifest가 그대로 남습니다.
+6. **공개 주소 확인**(upload) — 올린 뒤 공개 주소에서 manifest의 `runUtc`와 조각 1개의 sha256(그리고 `Content-Encoding`이 없는지)을 대조합니다.
 
 ## 출처와 이용 조건
 
@@ -44,16 +49,16 @@ GitHub 예약 실행은 부하가 크면 늦어지거나 건너뛸 수 있습니
 
 설정은 모두 **환경 변수**로만 받습니다. 코드와 이 저장소에는 값이 없습니다.
 
-| 이름 | 종류 | 필수 | 기본값 | 설명 |
-|---|---|---|---|---|
-| `R2_ACCESS_KEY_ID` | Secret | 예 | — | R2 S3 토큰의 Access Key ID. 권한은 "Object Read & Write, 이 버킷만" |
-| `R2_SECRET_ACCESS_KEY` | Secret | 예 | — | 같은 토큰의 Secret Access Key |
-| `R2_ENDPOINT` | Secret | 예 | — | S3 API 주소(`https://<계정>.r2.cloudflarestorage.com`). 계정 식별자가 들어 있어 비밀로 둡니다 |
-| `GLOBE_PUBLIC_BASE_URL` | Variable | 예 | — | 공개 주소의 머리(끝의 `/`는 있어도 없어도 됩니다). manifest는 `<이 값>/<R2_PREFIX>/manifest.json`에 있어야 하고, 앱이 받는 manifest 전체 주소와 같은 곳을 가리켜야 합니다 |
-| `R2_BUCKET` | Variable | 아니오 | `weatherchart-globe` | 버킷 이름 |
-| `R2_PREFIX` | Variable | 아니오 | `globe/v1` | 객체 키 머리 |
+| 이름 | 종류 | 필수 | 기본값 | 쓰는 잡 | 설명 |
+|---|---|---|---|---|---|
+| `R2_ACCESS_KEY_ID` | Secret | 예 | — | upload | R2 S3 토큰의 Access Key ID. 권한은 "Object Read & Write, 이 버킷만" |
+| `R2_SECRET_ACCESS_KEY` | Secret | 예 | — | upload | 같은 토큰의 Secret Access Key |
+| `R2_ENDPOINT` | Secret | 예 | — | upload | S3 API 주소(`https://<계정>.r2.cloudflarestorage.com`). 계정 식별자가 들어 있어 비밀로 둡니다 |
+| `GLOBE_PUBLIC_BASE_URL` | Variable | 예 | — | build·upload | 공개 주소의 머리(끝의 `/`는 있어도 없어도 됩니다). manifest는 `<이 값>/<R2_PREFIX>/manifest.json`에 있어야 하고, 앱이 받는 manifest 전체 주소와 같은 곳을 가리켜야 합니다 |
+| `R2_BUCKET` | Variable | 아니오 | `weatherchart-globe` | upload | 버킷 이름 |
+| `R2_PREFIX` | Variable | 아니오 | `globe/v1` | build·upload | 객체 키 머리 |
 
-공개 주소(r2.dev, Worker, 사용자 도메인 중 무엇이든)는 코드에 박지 않고 `GLOBE_PUBLIC_BASE_URL` 하나로만 받습니다. 이름이 빠졌거나 `https://`로 시작하지 않으면 값은 출력하지 않고 빠진 이름만 알리고 멈춥니다.
+공개 주소(r2.dev, Worker, 사용자 도메인 중 무엇이든)는 코드에 박지 않고 `GLOBE_PUBLIC_BASE_URL` 하나로만 받습니다. 이름이 빠졌거나 `https://`로 시작하지 않으면 값은 출력하지 않고 빠진 이름만 알리고 멈춥니다. build 잡은 비밀 없이 공개 변수 둘(`GLOBE_PUBLIC_BASE_URL`·`R2_PREFIX`)만 받습니다.
 
 설정하는 곳은 저장소 **Settings → Secrets and variables → Actions**입니다(Secrets 탭에 비밀 3개, Variables 탭에 변수). 명령으로 하려면 다음과 같이 하고, 값은 물어볼 때 붙여 넣습니다(터미널 기록·파일·채팅에 남기지 않습니다).
 
@@ -64,7 +69,7 @@ gh secret set R2_ENDPOINT --repo <소유자>/<저장소>
 gh variable set GLOBE_PUBLIC_BASE_URL --repo <소유자>/<저장소>
 ```
 
-비밀은 워크플로의 **수집 단계에만** 전달하고, 워크플로에는 `pull_request` 계열 트리거가 없어 포크나 외부 변경에는 비밀이 가지 않습니다. 실행 로그는 공개 저장소라 누구나 볼 수 있으므로, 실패 메시지에서 엔드포인트 주소·키를 가립니다. 비밀을 출력하는 단계를 추가하지 마세요.
+비밀은 워크플로의 **upload 잡 중 업로드 단계에만** 전달하고, 워크플로에는 `pull_request` 계열 트리거가 없어 포크나 외부 변경에는 비밀이 가지 않습니다. 실행 로그는 공개 저장소라 누구나 볼 수 있으므로, 실패 메시지에서 엔드포인트 주소·키를 가립니다. 비밀을 출력하는 단계를 추가하지 마세요. 비밀이 다른 단계·잡으로 새지 않는지는 시험(`test_workflow.py`)이 지킵니다.
 
 ## R2에 올라가는 것
 
@@ -80,19 +85,74 @@ gh variable set GLOBE_PUBLIC_BASE_URL --repo <소유자>/<저장소>
 - 조각에는 `Content-Encoding`을 붙이지 않습니다. 붙으면 받는 쪽에서 압축이 풀려 manifest의 sha256 검사가 깨집니다.
 - 이 저장소는 오래된 회차를 지우지 않습니다. 버킷의 수명 규칙(예: `runs/` 접두사 14일)으로 지웁니다. 수집이 그 기간보다 오래 멈추면 manifest가 지워진 조각을 가리키게 됩니다.
 
+## 비밀과 외부 코드를 떼어 놓은 구조
+
+**위험이었던 것**: 수집에는 `numpy`·`Pillow`·`eccodes`와 그 하위 의존 패키지(PyPI 코드)가 필요합니다. 이 코드가 R2 키와 한 프로세스·한 환경에 있으면, 패키지 하나가 오염될 때 키를 읽어 앱이 믿는 공개 버킷에 임의 자료를 쓸 수 있습니다. 앱은 manifest 안의 sha256만 확인하므로 목록과 조각을 함께 바꾸면 통과합니다.
+
+**해결한 방법**: 일을 두 잡으로 나눠 키가 외부 코드와 만나지 않게 했습니다.
+
+| | build 잡 | upload 잡 |
+|---|---|---|
+| 비밀 | 없음 | R2 키 3개(업로드 단계에만) |
+| 외부 코드 | PyPI wheel 9개. 해시로 고정(`--require-hashes`)해 목록에 없거나 해시가 다르면 설치를 거부 | 설치하지 않음. 러너에 있는 `aws` CLI와 표준 라이브러리만(`python3 -I`) |
+| 하는 일 | 시험, 회차 선택, 묶기, 묶음을 artifact로 넘김 | 묶음 검사, 업로드, 공개 주소 확인 |
+
+- 올리는 코드(`tool/publish_pack.py`)는 artifact가 아니라 upload 잡이 저장소에서 새로 받습니다. build 잡이 바꿔 치울 수 없습니다.
+- upload 잡은 넘어온 묶음도 믿지 않습니다. 올리기 전에 manifest의 모든 조각을 **실제 파일과** 크기·sha256으로 대조하고, 조각 이름을 `<레이어>-<시각 3자리>.bin.gz` 꼴로 제한하며(이름이 R2 키가 되기 때문), 목록에 없는 파일·항목과 비정상적인 크기를 거부합니다. `manifest.json`도 `split_globe_pack`이 쓰는 글 그대로여야 하고(중복 키처럼 파서마다 달리 읽히는 글을 거릅니다), 회차는 ASCII 표기·달력에 있는 날짜·지금보다 미래가 아니어야 합니다. 하나라도 어긋나면 R2에 아무것도 올리지 않습니다.
+- 외부 액션(`actions/*`)은 태그가 아니라 커밋 SHA로 고정했습니다. upload 잡은 `checkout`과 `download-artifact` 둘만 씁니다.
+- 아래는 시험이 지킵니다: `publish_pack.py`가 표준 라이브러리만 불러오는지(`test_publish_pack.py`), 비밀이 upload 잡의 업로드 단계에만 가는지·upload 잡이 패키지를 설치하지 않는지·build 잡이 해시 검사로만 설치하는지·액션이 SHA로 고정됐는지(`test_workflow.py`), 잠금 파일이 모든 패키지를 해시와 함께 고정했는지(`test_requirements_lock.py`).
+
+**남는 위험**: build 잡이 오염되면 R2 키는 읽지 못하지만 *잘못된 날씨 자료*를 묶어 올리게 할 수는 있습니다. upload 잡의 검사는 형식과 목록·파일의 일관성을 볼 뿐 값이 맞는지는 모릅니다. 그래서 의존 패키지는 해시로 고정하고, 갱신은 사람이 차이를 보고 합니다(아래). 키는 "이 버킷만 Object Read & Write" 토큰으로 만드세요.
+
+## 의존성 고정과 갱신
+
+| 파일 | 역할 |
+|---|---|
+| `tool/requirements-globe.in` | 사람이 고치는 **최상위 고정**(`numpy`·`Pillow`·`eccodes`). 앱 저장소의 원래 `requirements-globe.txt`와 같은 내용 |
+| `tool/requirements-globe.txt` | **잠금 파일.** 하위 의존성까지 9개 패키지를 `이름==버전`과 해시로 고정. build 잡이 설치하는 파일 |
+
+잠금 파일의 해시는 **GitHub Actions `ubuntu-latest`(Linux x86_64)에서 CPython 3.13이 받는 wheel**의 sha256입니다. 각 해시 바로 위 주석이 그 wheel 파일 이름입니다(`manylinux…x86_64` 또는 `py3-none-any`). 다른 운영체제·CPU·파이썬 버전에서는 설치가 거부됩니다(`--require-hashes`가 맞는 파일을 찾지 못합니다). 윈도우에서 설치해 보면 `eccodeslib`(리눅스 전용)에서 멈추는 것으로 확인했습니다. 그래서 로컬 개발은 아래 "로컬 실행과 시험"처럼 `.in`으로 설치합니다.
+
+**갱신하는 법**
+
+1. `tool/requirements-globe.in`의 버전을 고칩니다.
+2. 잠금 파일을 다시 만듭니다(`uv`와 `pip`, 인터넷이 필요합니다).
+
+   ```sh
+   python tool/lock_requirements.py
+   ```
+
+3. `git diff tool/requirements-globe.txt`로 바뀐 패키지와 wheel 이름을 눈으로 확인하고, 새 버전의 변경 내용을 봅니다. 하위 의존성도 새 버전으로 바뀔 수 있습니다.
+4. (선택) pip이 같은 대상에서 해시 검사 모드로 받는지 확인합니다. 아래가 "Successfully downloaded"로 끝나야 합니다(받은 파일은 열지 말고 폴더째 버립니다).
+
+   ```sh
+   python -m pip download --isolated --require-hashes --no-deps --only-binary=:all: --python-version 3.13 --implementation cp --abi cp313 --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 --platform manylinux2014_x86_64 -r tool/requirements-globe.txt -d <새 빈 폴더>
+   ```
+
+5. `python -m unittest discover -s tool`을 돌리고, 푸시한 뒤 Actions에서 `collect-globe`를 수동 실행해 build 잡의 "의존성 설치"가 통과하는지 봅니다.
+
+**왜 `uv`와 `pip`을 함께 쓰나**: `pip download --platform …`만으로는 잠금 파일을 만들 수 없었습니다(실측). pip은 환경 표식을 이 컴퓨터 기준으로 평가해서 윈도우에서는 리눅스 전용 의존성(`eccodeslib`·`eckitlib`)을 빠뜨립니다. 또 `--platform manylinux_2_28_x86_64`처럼 하나만 적으면 낮은 태그(`manylinux2014`)의 wheel을 못 찾아 `cffi`를 엉뚱한 옛 버전(2.0.0b1)으로 고르기도 합니다. 그래서 하위 의존성 목록은 `uv`가 리눅스 x86_64·CPython 3.13 기준으로 풀고, 각 패키지의 wheel은 `pip`이 같은 대상에서 고르게 해서(`--only-binary`: 빌드 스크립트를 실행하지 않음) 받은 파일의 sha256(`pip hash`와 같은 값)을 적습니다. 모든 패키지에 해당 대상의 wheel이 정확히 하나씩 있어 해시도 패키지당 하나입니다.
+
+**갱신이 멈추면**: 새 버전의 wheel이 더 높은 `manylinux` 태그(예: `manylinux_2_34`)만 내면 `pip download`가 "맞는 배포를 찾지 못함"으로 멈춥니다. 그때 `lock_requirements.py`의 `PLATFORMS` 범위와 잠금 파일 머리말의 glibc 숫자를 올리고, 러너의 glibc가 그 이상인지 확인합니다.
+
 ## 로컬 실행과 시험
 
-`eccodes`가 필요하므로 폴더 안 가상환경에 설치합니다.
+`eccodes`가 필요하므로 폴더 안 가상환경에 설치합니다. 잠금 파일은 리눅스 러너 전용이라 로컬에서는 최상위 고정(`.in`)으로 설치합니다(해시 검사 없음, 개발용).
 
 ```sh
 python -m venv .venv
-.venv/bin/python -m pip install -r tool/requirements-globe.txt   # Windows: .venv\Scripts\python
+.venv/bin/python -m pip install -r tool/requirements-globe.in   # Windows: .venv\Scripts\python
 .venv/bin/python -m unittest discover -s tool -v
 ```
 
-시험은 네트워크를 쓰지 않습니다. `test_collect_latest.py`는 가짜 전송과 가짜 `aws`로 회차 선택, 중복 건너뛰기, manifest가 마지막인지, 중간 실패 때 manifest를 올리지 않는지, 키 철자를 확인하고, `test_globe_collector.py`는 복사해 온 수집 도구의 회차·강수 경계를 확인합니다.
+시험은 네트워크를 쓰지 않습니다. `test_collect_latest.py`는 가짜 전송으로 회차 선택, 중복 건너뛰기, 묶기 인자 규칙을, `test_publish_pack.py`는 가짜 `aws`와 가짜 공개 주소로 묶음 검사, manifest가 마지막인지, 중간 실패 때 manifest를 올리지 않는지, 키 철자를 확인합니다. `test_workflow.py`·`test_requirements_lock.py`는 위 구조와 잠금 파일을, `test_globe_collector.py`는 복사해 온 수집 도구의 회차·강수 경계를 확인합니다.
 
-로컬에서 `python tool/collect_latest.py`를 직접 돌리면 **실제로 NOAA에서 받고 R2에 올립니다.** 위 환경 변수를 셸에 설정하고(파일에 두지 마세요) `aws` CLI v2가 필요합니다.
+로컬에서 두 단계를 직접 돌릴 수 있습니다. **`publish_pack.py`는 실제로 R2에 올립니다.** 위 환경 변수를 셸에 설정하고(파일에 두지 마세요) `aws` CLI v2가 필요합니다.
+
+```sh
+python tool/collect_latest.py <작업 폴더>     # 실제로 NOAA에서 받음. 묶음은 <작업 폴더>/P (R2 키 불필요)
+python3 -I tool/publish_pack.py <작업 폴더>/P  # 묶음을 검사하고 실제로 R2에 올림
+```
 
 ## 예약 실행이 꺼지지 않게 하기 (60일 규칙)
 
@@ -122,15 +182,18 @@ gh api repos/<소유자>/<저장소>/actions/workflows/collect-globe.yml --jq .s
 
 ## 수집 도구 원본
 
-수집 도구의 원본은 웨더차트 앱 저장소의 `tool/`에 있습니다. 원본이 바뀌면 이 저장소에도 옮깁니다. 아래 일곱 개는 원본을 한 글자도 고치지 않고 복사한 것입니다.
+수집 도구의 원본은 웨더차트 앱 저장소의 `tool/`에 있습니다. 원본이 바뀌면 이 저장소에도 옮깁니다. 아래 여섯 개는 원본을 한 글자도 고치지 않고 복사한 것입니다.
 
-`build_weather_globe_sample.py` · `build_globe_temperature_pressure.py` · `build_globe_east_asia_clouds.py` · `split_globe_pack.py` · `finalize_globe_pack.py` · `test_globe_collector.py` · `requirements-globe.txt`
+`build_weather_globe_sample.py` · `build_globe_temperature_pressure.py` · `build_globe_east_asia_clouds.py` · `split_globe_pack.py` · `finalize_globe_pack.py` · `test_globe_collector.py`
 
-이 저장소에만 있는 파일은 `tool/collect_latest.py`, `tool/test_collect_latest.py`, `.github/workflows/`의 두 워크플로입니다. 원본과 같은지는 앱 저장소 쪽에서 `git show main:tool/<파일> | sha256sum`으로 구한 값을 이 저장소의 `sha256sum tool/<파일>`과 비교해서 봅니다. 지구 그림(JPEG)은 앱이 이 수집 경로에서 쓰지 않아 복사하지 않았고, 수집기는 빈 `earth.jpg`를 임시 폴더에 만들어 다시 받지 않게 합니다.
+원본의 `requirements-globe.txt`(최상위 3개 고정)는 이 저장소에서 `requirements-globe.in`이라는 이름으로 같은 내용을 두고, `requirements-globe.txt`는 그것을 해시로 잠근 파일입니다(위 '의존성 고정과 갱신').
+
+이 저장소에만 있는 파일은 `tool/collect_latest.py`(build 잡), `tool/publish_pack.py`(upload 잡), `tool/lock_requirements.py`(잠금 생성), 시험 파일들(`test_collect_latest.py`·`test_publish_pack.py`·`test_workflow.py`·`test_requirements_lock.py`·`globe_fakes.py`), `.github/workflows/`의 두 워크플로입니다. 원본과 같은지는 앱 저장소 쪽에서 `git show main:tool/<파일> | sha256sum`으로 구한 값을 이 저장소의 `sha256sum tool/<파일>`과 비교해서 봅니다(`.in`은 앱 저장소의 `requirements-globe.txt`와 비교). 지구 그림(JPEG)은 앱이 이 수집 경로에서 쓰지 않아 복사하지 않았고, 수집기는 빈 `earth.jpg`를 임시 폴더에 만들어 다시 받지 않게 합니다.
 
 ## 한계
 
-- **비밀과 의존 패키지가 같은 환경에 있습니다.** 수집 단계의 파이썬 프로세스가 `numpy`·`Pillow`·`eccodes`를 불러오는 동안 R2 키가 환경 변수에 있고, `requirements-globe.txt`는 이 셋만 버전을 고정합니다. `eccodes`가 끌어오는 `eccodeslib`·`cffi`·`attrs` 같은 의존성은 고정하지 않아 매 실행 최신판이 설치됩니다. 의존 패키지가 오염되면 키를 읽을 수 있습니다. 그래서 R2 토큰은 반드시 "이 버킷만 Object Read & Write"로 만드세요(최악의 경우도 이 버킷의 자료를 바꾸거나 지우는 데 그칩니다). 근본 대책은 해시 고정 잠금 파일(`pip install --require-hashes`)이나 빌드(비밀 없음)와 업로드(비밀 있음)를 별도 job으로 나누는 것이며 후속 과제입니다.
+- **비밀과 의존 패키지가 같은 환경에 있던 위험은 해결했습니다**(잡 분리 + 해시 고정 — 위 '비밀과 외부 코드를 떼어 놓은 구조'). 남은 것은 두 가지입니다. ① 오염된 build 잡은 키를 읽지 못해도 잘못된 날씨 자료를 올리게 만들 수 있습니다(업로드 전 검사는 형식·일관성만 봅니다). ② 저장소 비밀은 이 저장소의 어느 브랜치에서 돌린 워크플로든 받을 수 있습니다(쓰기 권한자 한정). 더 줄이려면 upload 잡에 GitHub **Environment**를 걸고(배포 브랜치를 `main`으로 제한) 비밀을 환경 비밀로 옮기세요. 설정 변경이 필요해 쓰지 않았습니다.
+- upload 잡이 실패하면 Actions에서 **Re-run failed jobs**로 upload 잡만 다시 돌릴 수 있습니다(묶음 artifact는 1일 보관). 그사이 더 새 회차가 올라갔다면 upload 잡은 올리지 않고 끝납니다. 하루가 지나면 다음 예약 실행이 새로 묶습니다.
 - 알림: 예약 실행 실패 메일은 `cron` 줄을 마지막으로 바꾼 사용자에게 갑니다(공식 문서). 메일을 받을 계정이 첫 푸시를 하세요.
 - 새 manifest는 조각을 모두 올린 직후 공개되고, 그다음에 공개 주소 확인을 합니다. 공개 경로 설정이 잘못돼 있으면 새 manifest가 노출된 채 실행이 실패합니다(앱은 받지 못한 조각 때문에 이전 회차로 물러납니다). 설정을 고친 뒤에는 같은 회차를 중복으로 보고 건너뛰므로 다시 올릴 필요는 없습니다.
 - NOAA의 파일 이름이나 구조가 바뀌면 수집 도구를 고쳐야 합니다. 그때까지 수집은 실패로 끝나고 기존 manifest가 유지됩니다.
@@ -138,9 +201,10 @@ gh api repos/<소유자>/<저장소>/actions/workflows/collect-globe.yml --jq .s
 ## 처음 실행할 때 확인할 것
 
 1. Actions 탭에서 `collect-globe`를 수동 실행(Run workflow)합니다.
-2. 로그에서 `eccodes` 설치와 `aws` CLI 동작(R2 체크섬 포함), 걸린 시간, 마지막 `올림 완료:` 줄의 객체 수·바이트를 봅니다.
-3. `curl -sI <manifest 주소>`가 200과 `cache-control: public, max-age=60`을 돌려주고, 조각 주소의 응답에 `content-encoding` 헤더가 없는지 봅니다.
-4. 바로 한 번 더 실행하면 `이미 올린 회차입니다`로 끝나는지 봅니다.
+2. build 잡 로그에서 "의존성 설치"가 통과하는지(`--require-hashes` — 리눅스 wheel 해시가 러너에서 실제로 맞는지), 시험이 통과하는지, `eccodes`를 불러오는지, `묶음 완료:` 줄의 조각 수·걸린 시간을 봅니다. 마지막 단계의 "묶음 넘기기"가 `globe-pack` artifact를 올립니다.
+3. upload 잡 로그에서 `aws` CLI 동작(R2 체크섬 포함), 마지막 `올림 완료:` 줄의 객체 수·바이트를 봅니다. artifact를 풀면 `manifest.json`이 폴더 바로 아래에 있어야 합니다(없으면 "묶음 검사 실패: manifest.json이 없거나…"로 멈춥니다).
+4. `curl -sI <manifest 주소>`가 200과 `cache-control: public, max-age=60`을 돌려주고, 조각 주소의 응답에 `content-encoding` 헤더가 없는지 봅니다.
+5. 바로 한 번 더 실행하면 build 잡이 `이미 올린 회차입니다`로 끝나고 upload 잡이 건너뛰어지는지 봅니다.
 
 ## 라이선스
 

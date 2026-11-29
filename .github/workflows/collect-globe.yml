@@ -1,4 +1,9 @@
 # 최신 NOAA GFS 회차를 묶어 Cloudflare R2에 올린다. 설명은 README.md 참고.
+#
+# 잡을 둘로 나눈 까닭: R2 키가 PyPI 패키지(numpy·Pillow·eccodes와 그 하위 의존성)와 같은 곳에 있지 않게 하려는 것이다.
+#   build  — 비밀 없음. 해시로 고정한 패키지를 설치해 시험·수집·묶기를 한다. 묶음은 artifact로만 넘긴다.
+#   upload — 비밀은 이 잡의 업로드 단계에만 준다. PyPI 패키지를 설치하지 않고 러너에 있는 aws CLI와 표준 라이브러리만
+#            쓴다. build가 넘긴 묶음을 믿지 않고, 목록과 실제 파일을 대조한 뒤 올린다.
 name: collect-globe
 
 on:
@@ -17,9 +22,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  collect:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      publish: ${{ steps.collect.outputs.publish }}
     steps:
       # 외부 액션은 태그가 아니라 커밋 SHA로 고정한다(주석이 사람이 읽는 버전).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,15 +35,48 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+      # 잠금 파일에 해시가 있는 wheel만 설치한다. 목록에 없는 패키지나 해시가 다른 파일은 설치가 거부된다.
       - name: 의존성 설치
-        run: python -m pip install -r tool/requirements-globe.txt
+        run: 'python -m pip install --require-hashes --only-binary=:all: -r tool/requirements-globe.txt'  # 따옴표 필수: 일반 문자열 안의 ':all: '이 YAML 매핑으로 읽힌다
       - name: 시험
         run: python -m unittest discover -s tool -v
-      # 비밀은 이 단계에만 준다.
-      - name: 수집과 업로드
-        run: python tool/collect_latest.py
+      # 이 잡에는 비밀을 주지 않는다(아래 값은 모두 공개 변수).
+      - name: 회차 선택과 묶기
+        id: collect
+        run: python tool/collect_latest.py "$RUNNER_TEMP/globe"
         env:
           PYTHONUNBUFFERED: '1'
+          GLOBE_PUBLIC_BASE_URL: ${{ vars.GLOBE_PUBLIC_BASE_URL }}
+          R2_PREFIX: ${{ vars.R2_PREFIX }}
+      - name: 묶음 넘기기
+        if: steps.collect.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: globe-pack
+          path: ${{ runner.temp }}/globe/P
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0 # 조각이 이미 gzip이다
+          overwrite: true # 전체 다시 실행에서 같은 이름이 겹쳐도 실패하지 않게 한다
+
+  upload:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # 올리는 코드는 묶음이 아니라 이 저장소에서 새로 받는다(build 잡이 바꿔 치우지 못하게).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: globe-pack
+          path: ${{ runner.temp }}/pack
+      # 비밀은 이 단계에만 준다(잡·워크플로 수준 env에는 두지 않는다). -I는 환경 변수·사용자 site·스크립트 폴더를 파이썬 경로에서 빼고, -u는 로그를 바로 내보낸다.
+      - name: 검사와 업로드
+        run: python3 -I -u tool/publish_pack.py "$RUNNER_TEMP/pack"
+        env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
